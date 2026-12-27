@@ -361,6 +361,25 @@
   })();
 
   /* ========== Parse ========== */
+  function fetchWithTimeout(url, options, timeoutMs) {
+    if (typeof AbortController !== 'function' || !timeoutMs) {
+      return fetch(url, options);
+    }
+    const ctrl = new AbortController();
+    const timer = setTimeout(function () { ctrl.abort(); }, timeoutMs);
+    const opts = Object.assign({}, options, { signal: ctrl.signal });
+    return fetch(url, opts).then(function (res) {
+      clearTimeout(timer);
+      return res;
+    }, function (err) {
+      clearTimeout(timer);
+      if (err && err.name === 'AbortError') {
+        throw new Error('解析服务响应超时，请稍后重试');
+      }
+      throw err;
+    });
+  }
+
   async function startParse() {
     const { url, plat } = updateDetectUI();
     if (!url) {
@@ -387,12 +406,13 @@
     }
     // Instagram 只需要字符串重写(/share/<kind>/<id> → /<kind>/<id>),不碰原生桥
     if (plat === 'instagram') parseUrl = normalizeInstagramUrl(parseUrl);
+    const douyinDirectUrl = plat === 'douyin' ? douyinShareVideoUrl(parseUrl) : null;
 
     try {
-      const res = await fetch(API_BASE + '/api/parse?url=' + encodeURIComponent(parseUrl), {
+      const res = await fetchWithTimeout(API_BASE + '/api/parse?url=' + encodeURIComponent(parseUrl), {
         method: 'GET',
         cache: 'no-store'
-      });
+      }, douyinDirectUrl ? 8000 : 20000);
       const payload = await res.json().catch(() => null);
 
       if (!res.ok || !payload || !payload.success || !payload.data) {
@@ -419,6 +439,22 @@
       addHistory(data, parseUrl, linkInput.value.trim());
     } catch (err) {
       console.error(err);
+      // 解析 API 故障/国内直连 Cloudflare 超时时,抖音视频可直接抓国内
+      // iesdouyin 分享页的 _ROUTER_DATA 拿到无水印直链,不依赖解析服务。
+      if (plat === 'douyin' && douyinDirectUrl
+          && window.AppBridge && typeof AppBridge.fetchDouyinPage === 'function') {
+        parseLoadingTxt.textContent = '解析服务响应慢，尝试直接读取抖音页面…';
+        const direct = await fetchDouyinPageText(douyinDirectUrl)
+          .then(function (html) { return douyinDirectFromHtml(html, douyinDirectUrl); })
+          .catch(function () { return null; });
+        if (direct && direct.data) {
+          renderResult(direct.data, null);
+          bumpStats();
+          addHistory(direct.data, douyinDirectUrl, linkInput.value.trim());
+          showToast('已直接从抖音页面解析');
+          return;
+        }
+      }
       // 解析 API 故障时,小红书图文还有一条不依赖 API 的路:原生抓笔记页
       // 直出(标题/图片/实况全在页面状态里)。视频笔记接不了这条路,只能
       // 等 API 恢复。解析失败绝不展示演示假数据 —— 上游故障被包装成
@@ -756,8 +792,130 @@
    * 认这个干净形态,历史记录也更可读、不过期。其他形态原样返回。 */
   function normalizeDouyinShare(u) {
     const m = typeof u === 'string'
-      && u.match(/^(https:\/\/www\.iesdouyin\.com\/share\/(?:note|video)\/\d+)\/?(?:\?.*)?$/i);
-    return m ? m[1] + '/' : u;
+      && u.match(/^https?:\/\/(?:www\.)?iesdouyin\.com\/share\/(note|video)\/(\d+)\/?(?:\?.*)?$/i);
+    return m ? 'https://www.iesdouyin.com/share/' + m[1].toLowerCase() + '/' + m[2] + '/' : u;
+  }
+
+  /* 抖音视频页直抓目标:把 /share/video/<id>、douyin.com/video/<id> 或
+   * modal_id=<id> 统一成 https://www.iesdouyin.com/share/video/<id>/。
+   * 图文(/note/)不走直抓(匿名分享页 _ROUTER_DATA 是空壳),返回 null。 */
+  function douyinShareVideoUrl(u) {
+    if (typeof u !== 'string' || !u) return null;
+    if (/\/(?:share\/)?note\/\d+/i.test(u)) return null;
+    const m = u.match(/\/(?:share\/)?video\/(\d+)/i)
+      || u.match(/[?&]modal_id=(\d+)/i);
+    return m ? 'https://www.iesdouyin.com/share/video/' + m[1] + '/' : null;
+  }
+
+  /* 原生直抓抖音分享页 HTML(有桥时),回调 __nativeDouyinPage({ok, html}) 只到一次。
+   * 用于 Cloudflare 解析服务在国内普通网络超时/不可达时的视频直抓兜底。 */
+  function fetchDouyinPageText(shareUrl) {
+    return new Promise(function (resolve, reject) {
+      if (!(window.AppBridge && typeof AppBridge.fetchDouyinPage === 'function')) {
+        reject(new Error('no bridge'));
+        return;
+      }
+      let settled = false;
+      const finish = function (err, html) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { delete window.__nativeDouyinPage; } catch (_) { window.__nativeDouyinPage = null; }
+        if (err) reject(err); else resolve(html);
+      };
+      window.__nativeDouyinPage = function (payload) {
+        if (!payload || !payload.ok || typeof payload.html !== 'string') {
+          finish(new Error((payload && payload.error) || 'fetch failed'));
+          return;
+        }
+        finish(null, payload.html);
+      };
+      const timer = setTimeout(function () { finish(new Error('timeout')); }, 15000);
+      try { AppBridge.fetchDouyinPage(shareUrl); }
+      catch (e) { finish(e); }
+    });
+  }
+
+  /* 从 iesdouyin 分享页 HTML 提取 window._ROUTER_DATA 对象字面量。 */
+  function extractRouterData(html) {
+    if (typeof html !== 'string') return null;
+    const keyAt = html.indexOf('_ROUTER_DATA');
+    if (keyAt < 0) return null;
+    const openAt = html.indexOf('{', keyAt);
+    if (openAt < 0) return null;
+    let depth = 0, inStr = false, esc = false, quote = '';
+    for (let i = openAt; i < html.length; i++) {
+      const ch = html[i];
+      if (inStr) {
+        if (esc) { esc = false; continue; }
+        if (ch === '\\') { esc = true; continue; }
+        if (ch === quote) inStr = false;
+        continue;
+      }
+      if (ch === '"' || ch === "'") { inStr = true; quote = ch; continue; }
+      if (ch === '{') depth++;
+      else if (ch === '}') {
+        depth--;
+        if (depth === 0) {
+          return jsonishParse(html.slice(openAt, i + 1));
+        }
+      }
+    }
+    return null;
+  }
+
+  /* API 超时/故障时的抖音视频直取:从 iesdouyin 分享页 _ROUTER_DATA 拿到
+   * 标题、封面、时长与无水印直链(playwm -> play),无需经过 Cloudflare 解析 API。 */
+  function douyinDirectFromHtml(html, sourceUrl) {
+    const rd = extractRouterData(html);
+    const loader = rd && rd.loaderData;
+    if (!loader || typeof loader !== 'object') return null;
+    let item = null;
+    const keys = Object.keys(loader);
+    for (let i = 0; i < keys.length; i++) {
+      const page = loader[keys[i]];
+      const list = page && page.videoInfoRes && page.videoInfoRes.item_list;
+      if (Array.isArray(list) && list.length > 0) {
+        item = list[0];
+        break;
+      }
+    }
+    if (!item || !item.video) return null;
+    const video = item.video;
+    const playAddr = video.play_addr || {};
+    const urls = Array.isArray(playAddr.url_list) ? playAddr.url_list : [];
+    let playUrl = '';
+    for (let i = 0; i < urls.length; i++) {
+      if (typeof urls[i] === 'string' && urls[i].trim()) {
+        playUrl = httpsify(urls[i].trim()).replace('/playwm/', '/play/');
+        break;
+      }
+    }
+    if (!playUrl && typeof playAddr.uri === 'string' && playAddr.uri.trim()) {
+      playUrl = 'https://aweme.snssdk.com/aweme/v1/play/?video_id='
+        + encodeURIComponent(playAddr.uri.trim()) + '&ratio=720p&line=0';
+    }
+    if (!playUrl || /[?&]video_id=(?:&|$)/i.test(playUrl)) return null;
+    const coverList = video.cover && Array.isArray(video.cover.url_list) ? video.cover.url_list : [];
+    const cover = coverList.length ? httpsify(coverList[0]) : '';
+    const desc = (typeof item.desc === 'string' && item.desc.trim()) ? item.desc.trim() : '';
+    const durMs = typeof video.duration === 'number' ? video.duration : item.duration;
+    const duration = (typeof durMs === 'number' && durMs > 0) ? Math.round(durMs / 1000) : null;
+    const data = {
+      platform: 'douyin',
+      title: desc || '抖音视频',
+      desc: desc,
+      cover: cover,
+      duration: duration,
+      url: sourceUrl,
+      noteType: 'video',
+      kind: 'video',
+      type: 'video',
+      originDownloadVideoUrl: playUrl,
+      downloadVideoUrl: API_BASE + '/api/download?url=' + encodeURIComponent(sourceUrl) + '&raw=1&type=video',
+      _direct: true
+    };
+    return { data: data };
   }
 
   /* Instagram 分享链重写。App 的「复制链接」在部分版本给出

@@ -336,11 +336,23 @@
     mediaRetried[fb.url] = true;
     if (!(window.AppBridge && typeof AppBridge.download === 'function')) return false;
     dlTasks[fb.url] = { name: fb.name, state: 'running', cur: 0, total: -1 };
+    // 把按钮进度条绑定一并迁移到备用地址,否则备用完成后按钮会永久停在禁用态
+    if (nativeDownloads[url]) {
+      nativeDownloads[fb.url] = nativeDownloads[url];
+      delete nativeDownloads[url];
+    }
     renderTasks();
     try {
       AppBridge.download(fb.url, fb.name);
-    } catch (_) { delete dlTasks[fb.url]; return false; }
-    App.showToast('下载通道失败，已换备用地址重试');
+    } catch (_) {
+      delete dlTasks[fb.url];
+      if (nativeDownloads[fb.url]) {
+        nativeDownloads[url] = nativeDownloads[fb.url];
+        delete nativeDownloads[fb.url];
+      }
+      return false;
+    }
+    App.showToast('主通道下载失败，已换备用地址重试');
     return true;
   }
 
@@ -394,6 +406,8 @@
         renderTasks();
         return;
       }
+      delete mediaFallbacks[url];
+      delete mediaRetried[url];
       if (dlTasks[url]) { delete dlTasks[url]; renderTasks(); }
       const d = nativeDownloads[url];
       if (!d) return;
@@ -411,7 +425,12 @@
       // pause keeps the row visible in the paused state; a plain cancel
       // (no paused flag) drops the task
       const t = dlTasks[url];
-      if (!(t && t.state === 'paused')) { delete dlTasks[url]; renderTasks(); }
+      if (!(t && t.state === 'paused')) {
+        delete mediaFallbacks[url];
+        delete mediaRetried[url];
+        delete dlTasks[url];
+        renderTasks();
+      }
     }
   };
 

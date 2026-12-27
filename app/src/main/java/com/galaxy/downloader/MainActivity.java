@@ -74,6 +74,11 @@ public class MainActivity extends AppCompatActivity {
      * 「打开查看」 dialog — image notes download N files at once and stacked
      * dialogs bury the user (real-device feedback). Keyed by row id. */
     private final Set<Long> toastOnlyDownloads = new HashSet<>();
+    /** Metadata per DownloadManager row for 0-byte stall detection and
+     * in-app HttpURLConnection streaming fallback (API 29+). */
+    private final Map<Long, DownloadMeta> activeDownloadMetas = new HashMap<>();
+    private final java.util.concurrent.ExecutorService directDownloadExecutor =
+            java.util.concurrent.Executors.newFixedThreadPool(2);
     /** Offscreen WebView used to let XHS's own page JS hydrate the note
      * state when a static fetch only gets the empty shell. Main thread. */
     private WebView noteRenderView;
@@ -243,7 +248,15 @@ public class MainActivity extends AppCompatActivity {
             DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
             String cookie = CookieManager.getInstance().getCookie(url);
             if (cookie != null) req.addRequestHeader("cookie", cookie);
-            if (userAgent != null) req.addRequestHeader("User-Agent", userAgent);
+            String effectiveUa = (userAgent != null && !userAgent.isEmpty())
+                    ? userAgent
+                    : (webView != null ? webView.getSettings().getUserAgentString() : null);
+            if (effectiveUa != null && !effectiveUa.isEmpty()) {
+                req.addRequestHeader("User-Agent", effectiveUa);
+            }
+            if (isDouyinMediaUrl(url)) {
+                req.addRequestHeader("Referer", "https://www.douyin.com/");
+            }
             if (mimetype != null) req.setMimeType(mimetype);
             String name = destName != null && !destName.isEmpty()
                     ? destName
@@ -280,8 +293,14 @@ public class MainActivity extends AppCompatActivity {
             long id = dm.enqueue(req);
             // 图片完成只弹 toast:图文批量下载会连环弹「打开查看」对话框
             // (真机反馈),静图落相册,toast 报个名字就够。
-            if (extMime != null && extMime.startsWith("image/")) {
+            boolean toastOnly = extMime != null && extMime.startsWith("image/");
+            if (toastOnly) {
                 synchronized (toastOnlyDownloads) { toastOnlyDownloads.add(id); }
+            }
+            synchronized (activeDownloadMetas) {
+                activeDownloadMetas.put(id, new DownloadMeta(
+                        url, name, effectiveUa, dir, extMime, toastOnly,
+                        android.os.SystemClock.elapsedRealtime()));
             }
             android.util.Log.d("GalaxyDL", "enqueued id=" + id + " url=" + url);
             Toast.makeText(this, getString(R.string.download_started) + name,
@@ -481,6 +500,36 @@ public class MainActivity extends AppCompatActivity {
             });
         }
 
+        /** Direct fetch of a Douyin share video page (iesdouyin.com) when the
+         * Cloudflare parse API is unreachable or timing out on domestic
+         * networks. Returns window.__nativeDouyinPage({ok, html|error}). */
+        @JavascriptInterface
+        public void fetchDouyinPage(String url) {
+            if (!"appassets.androidplatform.net".equals(currentPageHost)) return;
+            if (url == null || url.isEmpty()) return;
+            if (!isAllowedDouyinPageUrl(url)) {
+                deliverDouyinPagePayload(buildNotePayload(false, null, "unsupported url"));
+                return;
+            }
+            final String fUrl = url;
+            mainHandler.post(() -> {
+                final String ua = webView != null
+                        ? webView.getSettings().getUserAgentString() : null;
+                new Thread(() -> {
+                    try {
+                        String html = httpGetString(fUrl, ua);
+                        if (html != null && html.contains("_ROUTER_DATA")) {
+                            deliverDouyinPagePayload(buildNotePayload(true, html, null));
+                        } else {
+                            deliverDouyinPagePayload(buildNotePayload(false, null, "no router data"));
+                        }
+                    } catch (Exception e) {
+                        deliverDouyinPagePayload(buildNotePayload(false, null, failReason(e)));
+                    }
+                }, "douyin-page-fetch").start();
+            });
+        }
+
         /** Task-bar cancel / pause: kill the DownloadManager row. Pause is
          * page-level state (DownloadManager has no public pause), resume
          * re-enqueues via download(). Byte-level tasks (live photos) are
@@ -510,6 +559,8 @@ public class MainActivity extends AppCompatActivity {
                     DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
                     try { dm.remove(found); } catch (Exception ignore) {}
                     synchronized (activeDownloads) { activeDownloads.remove(found); }
+                    synchronized (activeDownloadMetas) { activeDownloadMetas.remove(found); }
+                    synchronized (toastOnlyDownloads) { toastOnlyDownloads.remove(found); }
                 }
                 // Always settle the page's task row (paused rows stay visible).
                 notifyPage("cancelled", fUrl, 0, 0);
@@ -602,6 +653,29 @@ public class MainActivity extends AppCompatActivity {
         volatile HttpURLConnection conn;
     }
 
+    private static final class DownloadMeta {
+        final String url;
+        final String name;
+        final String userAgent;
+        final String dir;
+        final String extMime;
+        final boolean toastOnly;
+        final long startedAtMs;
+        volatile boolean gotBytes;
+        volatile boolean fallbackAttempted;
+
+        DownloadMeta(String url, String name, String userAgent, String dir,
+                     String extMime, boolean toastOnly, long startedAtMs) {
+            this.url = url;
+            this.name = name;
+            this.userAgent = userAgent;
+            this.dir = dir;
+            this.extMime = extMime;
+            this.toastOnly = toastOnly;
+            this.startedAtMs = startedAtMs;
+        }
+    }
+
     /** Renders the note URL in an offscreen WebView and lets XHS's own page
      * JS hydrate __INITIAL_STATE__: anonymous static fetches increasingly
      * get a client-hydration shell with EMPTY note data (risk control), but
@@ -691,6 +765,27 @@ public class MainActivity extends AppCompatActivity {
         mainHandler.post(() -> {
             if (webView != null) webView.evaluateJavascript(js, null);
         });
+    }
+
+    private void deliverDouyinPagePayload(String payload) {
+        final String js = "window.__nativeDouyinPage && __nativeDouyinPage(" + payload + ")";
+        mainHandler.post(() -> {
+            if (webView != null) webView.evaluateJavascript(js, null);
+        });
+    }
+
+    private static boolean isAllowedDouyinPageUrl(String url) {
+        try {
+            Uri u = Uri.parse(url);
+            String scheme = u.getScheme();
+            String host = u.getHost();
+            if (!"https".equalsIgnoreCase(scheme) || host == null) return false;
+            String h = host.toLowerCase(java.util.Locale.ROOT);
+            return h.equals("www.iesdouyin.com") || h.equals("iesdouyin.com")
+                    || h.equals("www.douyin.com") || h.equals("v.douyin.com");
+        } catch (Exception ignore) {
+            return false;
+        }
     }
 
     private static String buildNotePayload(boolean ok, String html, String error) {
@@ -1102,6 +1197,240 @@ public class MainActivity extends AppCompatActivity {
         }
     }
 
+    private static boolean isDouyinMediaUrl(String url) {
+        if (url == null || url.isEmpty()) return false;
+        try {
+            String host = Uri.parse(url).getHost();
+            if (host == null) return false;
+            String h = host.toLowerCase(java.util.Locale.ROOT);
+            return h.equals("aweme.snssdk.com")
+                    || h.endsWith(".snssdk.com")
+                    || h.equals("douyinvod.com") || h.endsWith(".douyinvod.com")
+                    || h.equals("zjcdn.com") || h.endsWith(".zjcdn.com")
+                    || h.equals("douyinpic.com") || h.endsWith(".douyinpic.com");
+        } catch (Exception ignore) {
+            return false;
+        }
+    }
+
+    /** Alternate ByteDance CDN line when aweme.snssdk.com line=0 stalls or fails. */
+    private static String alternateDouyinLineUrl(String url) {
+        if (url == null || !url.contains("aweme.snssdk.com")) return null;
+        if (url.contains("line=0")) return url.replace("line=0", "line=1");
+        if (url.contains("line=1")) return url.replace("line=1", "line=0");
+        return null;
+    }
+
+    /** Hands off a stalled or failed DownloadManager job (API 29+) to an in-app
+     * streaming HttpURLConnection download directly into MediaStore. Bypasses
+     * ROM DownloadManager quirks, follows https/http redirects with mobile UA +
+     * Referer, and retries aweme.snssdk.com line=1 before giving up. */
+    private void startDirectStreamDownload(DownloadMeta meta) {
+        if (Build.VERSION.SDK_INT < 29 || meta == null) return;
+        meta.fallbackAttempted = true;
+        final ByteTask task = new ByteTask();
+        synchronized (activeByteTasks) { activeByteTasks.put(meta.url, task); }
+        directDownloadExecutor.execute(() -> runDirectStreamDownload(task, meta));
+    }
+
+    private void runDirectStreamDownload(ByteTask task, DownloadMeta meta) {
+        boolean badContent = false;
+        try {
+            if (task.cancelled) return;
+            Uri savedUri = null;
+            String savedMime = meta.extMime;
+            try {
+                String[] outMime = new String[] { savedMime };
+                savedUri = streamMediaToStore(task, meta.url, meta, outMime);
+                savedMime = outMime[0];
+            } catch (IOException firstErr) {
+                if (task.cancelled) return;
+                String alt = alternateDouyinLineUrl(meta.url);
+                if (alt == null) throw firstErr;
+                android.util.Log.d("GalaxyDL", "direct stream primary failed, trying alt line: " + firstErr);
+                String[] outMime = new String[] { savedMime };
+                savedUri = streamMediaToStore(task, alt, meta, outMime);
+                savedMime = outMime[0];
+            }
+            if (task.cancelled || savedUri == null) return;
+            final Uri fUri = savedUri;
+            final String fMime = (savedMime == null || savedMime.isEmpty()) ? "*/*" : savedMime;
+            mainHandler.post(() -> {
+                notifyPage("done", meta.url, 1, 1);
+                if (meta.toastOnly) {
+                    Toast.makeText(MainActivity.this,
+                            getString(R.string.saved_toast, meta.name),
+                            Toast.LENGTH_SHORT).show();
+                } else {
+                    showOpenUriDialog(fUri, meta.name, fMime);
+                }
+            });
+        } catch (Exception e) {
+            android.util.Log.d("GalaxyDL", "direct stream fallback failed: " + e);
+            if ("bad_content".equals(e.getMessage())) badContent = true;
+            if (!task.cancelled) {
+                final int msgRes = badContent ? R.string.bad_content : R.string.download_failed;
+                mainHandler.post(() -> {
+                    notifyPage("done", meta.url, 0, 1);
+                    Toast.makeText(MainActivity.this, msgRes, Toast.LENGTH_LONG).show();
+                });
+            }
+        } finally {
+            synchronized (activeByteTasks) { activeByteTasks.remove(meta.url); }
+        }
+    }
+
+    private Uri streamMediaToStore(ByteTask task, String startUrl,
+                                   DownloadMeta meta, String[] outMime) throws IOException {
+        String current = startUrl;
+        HttpURLConnection conn = null;
+        try {
+            for (int hop = 0; hop < 6 && current != null; hop++) {
+                if (task.cancelled) return null;
+                conn = (HttpURLConnection) new URL(current).openConnection();
+                task.conn = conn;
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                conn.setInstanceFollowRedirects(false);
+                if (meta.userAgent != null && !meta.userAgent.isEmpty()) {
+                    conn.setRequestProperty("User-Agent", meta.userAgent);
+                }
+                if (isDouyinMediaUrl(current)) {
+                    conn.setRequestProperty("Referer", "https://www.douyin.com/");
+                }
+                int code = conn.getResponseCode();
+                if (code >= 300 && code < 400) {
+                    String loc = conn.getHeaderField("Location");
+                    conn.disconnect();
+                    conn = null;
+                    current = loc == null ? null : new URL(new URL(current), loc).toString();
+                    continue;
+                }
+                if (code != 200 && code != 206) {
+                    throw new IOException("HTTP " + code);
+                }
+                String ct = conn.getContentType();
+                if (ct != null) {
+                    int semi = ct.indexOf(';');
+                    if (semi >= 0) ct = ct.substring(0, semi);
+                    ct = ct.trim().toLowerCase(java.util.Locale.ROOT);
+                    if (ct.startsWith("text/") || "application/json".equals(ct)) {
+                        throw new IOException("bad_content");
+                    }
+                }
+                long total = conn.getContentLengthLong();
+                InputStream in = conn.getInputStream();
+                byte[] head = new byte[12];
+                int headLen = 0, r;
+                while (headLen < head.length && (r = in.read(head, headLen, head.length - headLen)) != -1) {
+                    if (task.cancelled) {
+                        try { in.close(); } catch (Exception ignore) {}
+                        return null;
+                    }
+                    headLen += r;
+                }
+                if (!looksLikeMedia(head, headLen)) {
+                    try { in.close(); } catch (Exception ignore) {}
+                    throw new IOException("bad_content");
+                }
+                String mime = (meta.extMime != null && !meta.extMime.isEmpty())
+                        ? meta.extMime
+                        : (ct != null && !ct.isEmpty() ? ct : "application/octet-stream");
+                outMime[0] = mime;
+                Uri collection = collectionForDir(meta.dir);
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, meta.name);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, meta.dir + "/Video Downloader");
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                Uri uri = getContentResolver().insert(collection, v);
+                if (uri == null) {
+                    try { in.close(); } catch (Exception ignore) {}
+                    throw new IOException("media store insert failed");
+                }
+                long written = 0;
+                long lastEmit = 0;
+                try {
+                    OutputStream os = getContentResolver().openOutputStream(uri);
+                    if (os == null) throw new IOException("stream open failed");
+                    try {
+                        os.write(head, 0, headLen);
+                        written = headLen;
+                        byte[] buf = new byte[16384];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            if (task.cancelled) {
+                                try { os.close(); } catch (Exception ignore) {}
+                                try { getContentResolver().delete(uri, null, null); } catch (Exception ignore) {}
+                                return null;
+                            }
+                            os.write(buf, 0, n);
+                            written += n;
+                            long nowMs = android.os.SystemClock.elapsedRealtime();
+                            if (nowMs - lastEmit >= 300 || (total > 0 && written >= total)) {
+                                lastEmit = nowMs;
+                                final long fCur = written, fTotal = total > 0 ? total : -1;
+                                mainHandler.post(() -> notifyPage("progress", meta.url, fCur, fTotal));
+                            }
+                        }
+                        os.flush();
+                    } finally {
+                        os.close();
+                    }
+                } catch (IOException ioe) {
+                    try { getContentResolver().delete(uri, null, null); } catch (Exception ignore) {}
+                    throw ioe;
+                } finally {
+                    try { in.close(); } catch (Exception ignore) {}
+                }
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                getContentResolver().update(uri, done, null, null);
+                return uri;
+            }
+            throw new IOException("too many redirects");
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+                if (task.conn == conn) task.conn = null;
+            }
+        }
+    }
+
+    private static Uri collectionForDir(String dir) {
+        if (Environment.DIRECTORY_MOVIES.equals(dir)) {
+            return MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        }
+        if (Environment.DIRECTORY_MUSIC.equals(dir)) {
+            return MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        }
+        if (Environment.DIRECTORY_PICTURES.equals(dir)) {
+            return MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        }
+        return MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+    }
+
+    private void showOpenUriDialog(Uri uri, String name, String mime) {
+        new AlertDialog.Builder(this)
+                .setTitle(R.string.saved_title)
+                .setMessage(getString(R.string.saved_message, name))
+                .setPositiveButton(R.string.open_action, (d, w) -> {
+                    try {
+                        Intent intent = new Intent(Intent.ACTION_VIEW);
+                        intent.setDataAndType(uri, mime);
+                        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                | Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(intent);
+                    } catch (Exception e) {
+                        android.util.Log.d("GalaxyDL", "open media uri failed: " + e);
+                        Toast.makeText(this, "没有找到可以打开该视频的应用",
+                                Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton(R.string.close_action, null)
+                .show();
+    }
+
     private void trackDownload(long id, String url) {
         synchronized (activeDownloads) {
             activeDownloads.put(id, url);
@@ -1131,6 +1460,8 @@ public class MainActivity extends AppCompatActivity {
             String url;
             synchronized (activeDownloads) { url = activeDownloads.get(id); }
             if (url == null) continue;
+            DownloadMeta meta;
+            synchronized (activeDownloadMetas) { meta = activeDownloadMetas.get(id); }
             Cursor c = null;
             try {
                 c = dm.query(new DownloadManager.Query().setFilterById(id));
@@ -1169,13 +1500,37 @@ public class MainActivity extends AppCompatActivity {
                     int reason = c.getInt(c.getColumnIndexOrThrow(
                             DownloadManager.COLUMN_REASON));
                     android.util.Log.d("GalaxyDL", "FAILED id=" + id + " reason=" + reason);
-                    finishDownload(id, url, false, R.string.download_failed);
+                    if (Build.VERSION.SDK_INT >= 29 && meta != null
+                            && !meta.fallbackAttempted && isDouyinMediaUrl(url)) {
+                        synchronized (activeDownloads) { activeDownloads.remove(id); }
+                        synchronized (activeDownloadMetas) { activeDownloadMetas.remove(id); }
+                        synchronized (toastOnlyDownloads) { toastOnlyDownloads.remove(id); }
+                        startDirectStreamDownload(meta);
+                    } else {
+                        finishDownload(id, url, false, R.string.download_failed);
+                    }
                 } else if (status == DownloadManager.STATUS_PENDING
                         || status == DownloadManager.STATUS_RUNNING) {
                     int reason = c.getInt(c.getColumnIndexOrThrow(
                             DownloadManager.COLUMN_REASON));
                     android.util.Log.d("GalaxyDL", "tick id=" + id + " status=" + status
                             + " reason=" + reason + " bytes=" + bytes + " total=" + total);
+                    if (meta != null && bytes > 0) meta.gotBytes = true;
+                    // Domestic ROM DownloadManager can stall at 0 bytes on Douyin
+                    // CDNs (or when queued behind system throttling); hand off
+                    // to our direct streaming downloader after 18s of 0-byte stall.
+                    if (Build.VERSION.SDK_INT >= 29 && meta != null && !meta.gotBytes
+                            && !meta.fallbackAttempted && bytes == 0
+                            && isDouyinMediaUrl(url)
+                            && (android.os.SystemClock.elapsedRealtime() - meta.startedAtMs) >= 18000L) {
+                        android.util.Log.d("GalaxyDL", "stalled 0B for 18s id=" + id + ", switching to direct stream");
+                        try { dm.remove(id); } catch (Exception ignore) {}
+                        synchronized (activeDownloads) { activeDownloads.remove(id); }
+                        synchronized (activeDownloadMetas) { activeDownloadMetas.remove(id); }
+                        synchronized (toastOnlyDownloads) { toastOnlyDownloads.remove(id); }
+                        startDirectStreamDownload(meta);
+                        continue;
+                    }
                     // PENDING must surface too (rate-limited upstream keeps
                     // jobs here for minutes): total <= 0 drives the page's
                     // indeterminate sweep instead of a frozen/empty bar.
@@ -1203,6 +1558,7 @@ public class MainActivity extends AppCompatActivity {
 
     private void finishDownload(long id, String url, boolean ok, int failMsgRes) {
         synchronized (activeDownloads) { activeDownloads.remove(id); }
+        synchronized (activeDownloadMetas) { activeDownloadMetas.remove(id); }
         final boolean toastOnly;
         synchronized (toastOnlyDownloads) { toastOnly = toastOnlyDownloads.remove(id); }
         mainHandler.post(() -> {
